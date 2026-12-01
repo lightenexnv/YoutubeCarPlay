@@ -1,0 +1,165 @@
+name: Build YouDash Module & IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct download URL to a decrypted YouTube + YouMod IPA (baseline: YouTube 21.42.4 + YouMod 2.0.0). Leave empty to build only YouTubeCarPlay.dylib."
+        required: false
+        type: string
+        default: ""
+      bundle_id:
+        description: "Bundle identifier for the packaged IPA"
+        required: false
+        type: string
+        default: "io.github.youtubecar.app"
+      reported_version:
+        description: "Reported YouTube version compatibility override (or 'native' to keep original)"
+        required: false
+        type: string
+        default: "21.45.4"
+      keep_extra_tweaks:
+        description: "Keep extra injected dylib tweaks from the input IPA (default strips unselected tweaks, keeping YouMod)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Set up Python build environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements-build.txt
+
+      - name: Compile YouTubeCarPlay.dylib
+        run: .venv/bin/python scripts/build_carplay.py --compile-only
+
+      - name: Package and audit source/module build kit
+        run: |
+          .venv/bin/python scripts/package_release.py
+          KIT_PATH=$(ls release/YouDash-*-build-kit.zip)
+          .venv/bin/python scripts/audit_release.py . \
+            --artifact build/YouTubeCarPlay.dylib \
+            --artifact "$KIT_PATH"
+
+      - name: Upload module and build-kit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeCarPlay-module-unsigned
+          path: |
+            build/YouTubeCarPlay.dylib
+            release/YouDash-*-build-kit.zip
+            release/release-manifest.json
+            release/SHA256SUMS
+
+      - name: Resolve optional input IPA URL
+        id: ipa_input
+        env:
+          INPUT_URL: ${{ inputs.ipa_url }}
+          SECRET_URL: ${{ secrets.IPA_URL }}
+        run: |
+          URL="${INPUT_URL:-$SECRET_URL}"
+          if [ -n "$URL" ]; then
+            echo "has_ipa=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_ipa=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download supplied decrypted IPA
+        if: steps.ipa_input.outputs.has_ipa == 'true'
+        env:
+          INPUT_URL: ${{ inputs.ipa_url }}
+          SECRET_URL: ${{ secrets.IPA_URL }}
+        run: |
+          URL="${INPUT_URL:-$SECRET_URL}"
+          curl -fSL --retry 3 --connect-timeout 20 -o "$RUNNER_TEMP/input.ipa" "$URL"
+          .venv/bin/python - <<'PY'
+          import os, pathlib, sys, zipfile
+          ipa = pathlib.Path(os.environ["RUNNER_TEMP"]) / "input.ipa"
+          if not ipa.is_file() or ipa.stat().st_size == 0 or not zipfile.is_zipfile(ipa):
+              sys.exit("Downloaded file is not a valid .ipa archive. Ensure ipa_url is a direct file download link, not a webpage.")
+          with zipfile.ZipFile(ipa) as zf:
+              apps = {p.split("/")[1] for p in zf.namelist() if p.startswith("Payload/") and ".app/" in p}
+          if len(apps) != 1:
+              sys.exit(f"Expected exactly 1 .app inside Payload/, found: {sorted(apps)}")
+          print("Verified input IPA app bundle:", next(iter(apps)))
+          PY
+
+      - name: Package unsigned YouDash IPA
+        if: steps.ipa_input.outputs.has_ipa == 'true'
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id || 'io.github.youtubecar.app' }}
+          REPORTED_VERSION: ${{ inputs.reported_version || '21.45.4' }}
+          KEEP_EXTRA: ${{ inputs.keep_extra_tweaks || false }}
+        run: |
+          KEEP_FLAG=""
+          if [ "$KEEP_EXTRA" = "true" ]; then
+            KEEP_FLAG="--keep-extra-tweaks"
+          fi
+          .venv/bin/python scripts/build_carplay.py \
+            --ipa "$RUNNER_TEMP/input.ipa" \
+            --unsigned \
+            --bundle-id "$BUNDLE_ID" \
+            --reported-version "$REPORTED_VERSION" \
+            $KEEP_FLAG
+
+      - name: Verify packaged unsigned IPA
+        if: steps.ipa_input.outputs.has_ipa == 'true'
+        run: |
+          .venv/bin/python - <<'PY'
+          import hashlib, json, pathlib, sys, zipfile
+          dist = pathlib.Path("dist")
+          ipas = sorted(dist.glob("*-unsigned.ipa"))
+          if len(ipas) != 1:
+              sys.exit(f"Expected 1 unsigned IPA in dist/, found: {ipas}")
+          ipa = ipas[0]
+          with zipfile.ZipFile(ipa) as zf:
+              names = zf.namelist()
+          if not any(n.endswith("Frameworks/YouTubeCarPlay.dylib") for n in names):
+              sys.exit("YouTubeCarPlay.dylib missing from packaged IPA")
+          forbidden = [n for n in names if "_CodeSignature" in n or n.endswith(".mobileprovision")]
+          if forbidden:
+              sys.exit(f"Signing artifacts still present in unsigned IPA: {forbidden[:5]}")
+          sha = hashlib.sha256(ipa.read_bytes()).hexdigest()
+          manifest = json.loads((dist / "build-manifest.json").read_text())
+          print(f"Packaged IPA: {ipa.name} ({ipa.stat().st_size} bytes, sha256={sha})")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload unsigned IPA artifact
+        if: steps.ipa_input.outputs.has_ipa == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeCarPlay-unsigned-ipa
+          path: |
+            dist/*-unsigned.ipa
+            dist/build-manifest.json
+
+      - name: Write build summary
+        if: always()
+        run: |
+          {
+            echo "## YouDash Build Summary"
+            echo ""
+            if [ "${{ steps.ipa_input.outputs.has_ipa }}" = "true" ]; then
+              echo "- **Unsigned IPA packaged:** Download the \`YouTubeCarPlay-unsigned-ipa\` artifact."
+              echo "- **CarPlay entitlement note:** Running video on CarPlay requires an Apple provisioning profile authorizing \`com.apple.developer.carplay-video\` (iOS 26.4–27.2 experimental). Free Apple ID sideloading does not grant this entitlement."
+            else
+              echo "- **Module compiled:** \`build/YouTubeCarPlay.dylib\` and \`release/YouDash-*-build-kit.zip\` uploaded in \`YouTubeCarPlay-module-unsigned\`."
+              echo "- **To package an IPA:** Open **Actions -> Build YouDash Module & IPA -> Run workflow**, provide a direct download URL to your decrypted YouTube + YouMod IPA (baseline: YouTube 21.42.4 + YouMod 2.0.0) in \`ipa_url\` (or configure repository secret \`IPA_URL\`), and run the workflow."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
